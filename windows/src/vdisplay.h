@@ -17,6 +17,7 @@ public:
 private:
     HANDLE h_ = INVALID_HANDLE_VALUE;
     bool created_ = false;
+    GUID guid_{};
     std::thread ping_;
     std::atomic<bool> stopPing_{false};
 };

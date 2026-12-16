@@ -26,7 +26,7 @@ final class VideoDecoder {
     private Thread outThread;
     private volatile boolean running;
     private boolean hevc;
-    private int width, height;
+    private int width, height, rotation;
     private boolean firstRendered;
 
     VideoDecoder(Listener l) { listener = l; }
@@ -36,11 +36,12 @@ final class VideoDecoder {
         surface = s;
     }
 
-    synchronized void setConfig(boolean hevc, int w, int h) {
-        if (codec != null && (hevc != this.hevc || w != width || h != height)) release();
+    synchronized void setConfig(boolean hevc, int w, int h, int rotation) {
+        if (codec != null && (hevc != this.hevc || w != width || h != height || rotation != this.rotation)) release();
         this.hevc = hevc;
         this.width = w;
         this.height = h;
+        this.rotation = rotation;
     }
 
     /** Feeds one Annex-B access unit. */
@@ -110,6 +111,7 @@ final class VideoDecoder {
 
     private MediaFormat baseFormat(String mime, byte[] buf, int off, int len) {
         MediaFormat f = MediaFormat.createVideoFormat(mime, width, height);
+        if (rotation != 0) f.setInteger(MediaFormat.KEY_ROTATION, rotation); // rotate on render (Surface output)
         extractCsd(f, buf, off, len);
         f.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, Math.max(width * height, 1 << 20));
         return f;

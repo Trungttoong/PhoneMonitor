@@ -174,10 +174,11 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, St
     }
 
     @Override
-    public void onVideoSize(int w, int h, int orient) {
+    public void onVideoSize(int w, int h, int orient, int rotation) {
         runOnUiThread(() -> {
-            videoW = w;
-            videoH = h;
+            boolean swap = rotation == 90 || rotation == 270;
+            videoW = swap ? h : w; // displayed size after rotation
+            videoH = swap ? w : h;
             int want = orient == 2 ? ActivityInfo.SCREEN_ORIENTATION_REVERSE_PORTRAIT
                      : orient == 1 ? ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
                                    : ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE;

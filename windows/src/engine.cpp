@@ -83,6 +83,14 @@ void Engine::log(const char* fmt, ...) {
     std::lock_guard<std::mutex> lk(m_);
     logs_.push_back(line);
     while (logs_.size() > 300) logs_.pop_front();
+    static FILE* f = [] {
+        wchar_t p[MAX_PATH];
+        if (!GetEnvironmentVariableW(L"APPDATA", p, MAX_PATH)) return (FILE*)nullptr;
+        std::wstring dir = std::wstring(p) + L"\\PhoneMonitor";
+        CreateDirectoryW(dir.c_str(), nullptr);
+        return _wfopen((dir + L"\\log.txt").c_str(), L"w");
+    }();
+    if (f) { fprintf(f, "%s\n", line); fflush(f); }
 }
 
 // ---------------------------------------------------------------------------
@@ -140,6 +148,13 @@ struct Engine::Session {
         for (int i = 0; i < 50 && alive && !e.stop_; i++) {
             if (cap.init(gdi)) {
                 input.setTarget(cap.desktopRect);
+                int tw, th;
+                targetSize(tw, th);
+                int cw = cap.width, ch = cap.height;
+                if (cap.rotation == 90 || cap.rotation == 270) std::swap(cw, ch);
+                if (s.extend && (cw != tw || ch != th))
+                    e.log("Cảnh báo: Windows giữ %dx%d thay vì %dx%d", cw, ch, tw, th);
+                if (cap.rotation) e.log("Màn hình xoay %d° (điện thoại tự xoay lại)", cap.rotation);
                 return true;
             }
             Sleep(100);
@@ -154,6 +169,7 @@ struct Engine::Session {
         ec.dstW = cap.width; ec.dstH = cap.height;
         int tw, th;
         targetSize(tw, th);
+        if (cap.rotation == 90 || cap.rotation == 270) std::swap(tw, th); // compare in native orientation
         double k = std::min((double)tw / cap.width, (double)th / cap.height);
         if (k < 1.0) { ec.dstW = (int)(cap.width * k); ec.dstH = (int)(cap.height * k); }
         ec.fps = s.fps;
@@ -175,11 +191,12 @@ struct Engine::Session {
     }
 
     bool sendVideoConfig() {
-        uint8_t cfg[10];
+        uint8_t cfg[11];
         cfg[0] = s.hevc ? 1 : 0;
         proto::put32(cfg + 1, (uint32_t)enc.config().dstW);
         proto::put32(cfg + 5, (uint32_t)enc.config().dstH);
         cfg[9] = (uint8_t)s.orientation;
+        cfg[10] = (uint8_t)(cap.rotation / 90); // display rotation of the frames
         forceKey = true;
         sent = 0; acked = 0;
         return conn.send(proto::MSG_VIDEO_CONFIG, cfg, sizeof(cfg));
@@ -252,9 +269,16 @@ struct Engine::Session {
         });
 
         int64_t lastEnc = 0, capT = nowUs(), statT = nowUs(), encSum = 0, blockedSince = 0;
+        int lostCount = 0, statTick = 0;
         uint64_t statFrames = 0, statBytes = 0;
         bool pending = true;
         auto sendPacket = [&](const uint8_t* d, size_t n, int64_t pts, bool key) {
+            static FILE* dump = [] {
+                wchar_t v[8], p[MAX_PATH];
+                if (!GetEnvironmentVariableW(L"PM_DUMP", v, 8) || !GetEnvironmentVariableW(L"APPDATA", p, MAX_PATH)) return (FILE*)nullptr;
+                return _wfopen((std::wstring(p) + L"\\PhoneMonitor\\dump.h264").c_str(), L"wb");
+            }();
+            if (dump) { fwrite(d, 1, n, dump); fflush(dump); }
             uint8_t h[9];
             proto::put64(h, (uint64_t)pts);
             h[8] = key ? 1 : 0;
@@ -277,13 +301,15 @@ struct Engine::Session {
             int timeout = (pending || s.constantFps) ? (int)std::max<int64_t>(0, (lastEnc + interval - now) / 1000) : 50;
             int r = cap.next(timeout);
             if (r < 0) {
-                int ow = cap.width, oh = cap.height;
+                int ow = cap.width, oh = cap.height, orot = cap.rotation;
                 ID3D11Device* oldDev = cap.device();
+                if (++lostCount <= 3 || lostCount % 50 == 0) e.log("Mất capture (Windows đổi chế độ màn hình) x%d -> khởi tạo lại", lostCount);
                 while (alive && !e.stop_ && !cap.init(gdi)) Sleep(200);
                 if (!alive || e.stop_) break;
                 input.setTarget(cap.desktopRect);
                 bool devChanged = enc.isGpu() && cap.device() != oldDev;
                 if ((cap.width != ow || cap.height != oh || devChanged) && !openEncoder()) break;
+                if (cap.rotation != orot && !(cap.width != ow || cap.height != oh || devChanged) && !sendVideoConfig()) break;
                 forceKey = true;
                 pending = true;
                 continue;
@@ -329,17 +355,24 @@ struct Engine::Session {
                     lmax = latMax;
                     latSum = 0; latN = 0; latMax = 0; decSum = 0; decN = 0;
                 }
-                std::lock_guard<std::mutex> lk(e.m_);
-                e.stats_.fps = (float)(statFrames / sec);
-                e.stats_.mbps = (float)(statBytes * 8 / sec / 1e6);
-                e.stats_.encodeMs = statFrames ? (float)(encSum / 1000.0 / statFrames) : 0.f;
-                if (lat > 0) { e.stats_.latencyMs = (float)lat; e.stats_.latencyMaxMs = (float)lmax; }
-                if (dec > 0) e.stats_.decodeMs = (float)dec;
-                e.latHist_.push_back(e.stats_.latencyMs);
-                e.fpsHist_.push_back(e.stats_.fps);
-                while ((int)e.latHist_.size() > HISTORY) e.latHist_.pop_front();
-                while ((int)e.fpsHist_.size() > HISTORY) e.fpsHist_.pop_front();
+                EngineStats snap;
+                {
+                    std::lock_guard<std::mutex> lk(e.m_);
+                    e.stats_.fps = (float)(statFrames / sec);
+                    e.stats_.mbps = (float)(statBytes * 8 / sec / 1e6);
+                    e.stats_.encodeMs = statFrames ? (float)(encSum / 1000.0 / statFrames) : 0.f;
+                    if (lat > 0) { e.stats_.latencyMs = (float)lat; e.stats_.latencyMaxMs = (float)lmax; }
+                    if (dec > 0) e.stats_.decodeMs = (float)dec;
+                    e.latHist_.push_back(e.stats_.latencyMs);
+                    e.fpsHist_.push_back(e.stats_.fps);
+                    while ((int)e.latHist_.size() > HISTORY) e.latHist_.pop_front();
+                    while ((int)e.fpsHist_.size() > HISTORY) e.fpsHist_.pop_front();
+                    snap = e.stats_;
+                }
                 statT = now; statFrames = 0; statBytes = 0; encSum = 0;
+                if (++statTick % 20 == 0) // log() takes e.m_ itself -> must be outside the lock
+                    e.log("[stats] %.0f fps, trễ %.0f ms (giải mã %.0f), %.1f Mbps, inflight %llu", snap.fps, snap.latencyMs,
+                          snap.decodeMs, snap.mbps, (unsigned long long)(sent - acked));
             }
         }
         alive = false;
@@ -363,7 +396,8 @@ void Engine::threadMain() {
         return;
     }
     const uint16_t port = proto::LOCAL_PORT;
-    bool deviceReady = false, forceInstall = false, waitedMsg = false;
+    bool deviceReady = false, forceInstall = false, waitedMsg = false, versionMismatch = false;
+    int mismatchCount = 0;
     int failures = 0;
 
     auto setupDevice = [&]() -> bool {
@@ -433,11 +467,20 @@ void Engine::threadMain() {
                 phone_.w = w; phone_.h = h; phone_.hz = mhz / 1000.f; phone_.dpi = (int)proto::get32(&p[14]);
                 if (ver != proto::VERSION) {
                     ok = false;
-                    forceInstall = true;
-                    deviceReady = false;
+                    versionMismatch = true;
                 }
             }
-            if (forceInstall) log("App trên điện thoại khác phiên bản -> cài lại");
+            if (versionMismatch) {
+                versionMismatch = false;
+                if (++mismatchCount <= 1) {
+                    log("App trên điện thoại khác phiên bản -> cài lại");
+                    forceInstall = true;
+                    deviceReady = false;
+                } else if (mismatchCount == 2) {
+                    log("Lỗi: PhoneMonitor.apk đi kèm không khớp phiên bản app Windows. Hãy dùng đúng bộ file của cùng bản phát hành.");
+                }
+                if (mismatchCount >= 2) for (int i = 0; i < 100 && !stop_; i++) Sleep(100);
+            }
         }
         if (!ok) {
             conn.close();
@@ -447,6 +490,7 @@ void Engine::threadMain() {
         }
         conn.setRecvTimeout(0);
         failures = 0;
+        mismatchCount = 0;
         log("Đã kết nối: %dx%d @%dHz", w, h, hz);
         state_ = EngineState::Streaming;
         {

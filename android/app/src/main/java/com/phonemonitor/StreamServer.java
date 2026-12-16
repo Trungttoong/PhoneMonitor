@@ -21,7 +21,7 @@ final class StreamServer implements VideoDecoder.Listener {
 
     interface Ui {
         void onConnected(boolean connected);
-        void onVideoSize(int w, int h, int orient);
+        void onVideoSize(int w, int h, int orient, int rotation);
         void onStreaming();
         int[] displayInfo(); // w, h, refresh mHz, dpi
     }
@@ -105,9 +105,11 @@ final class StreamServer implements VideoDecoder.Listener {
                     boolean hevc = buf[0] == 1;
                     int w = getInt(buf, 1), h = getInt(buf, 5);
                     int orient = len >= 10 ? (buf[9] & 0xFF) : (h > w ? 1 : 0);
-                    decoder.setConfig(hevc, w, h);
+                    // PC display is rotated by rot*90 (Windows portrait); rotate back on the phone
+                    int rot = len >= 11 ? (buf[10] & 3) * 90 : 0;
+                    decoder.setConfig(hevc, w, h, rot);
                     Ui cu = ui;
-                    if (cu != null) cu.onVideoSize(w, h, orient);
+                    if (cu != null) cu.onVideoSize(w, h, orient, rot);
                 } else if (type == Protocol.MSG_VIDEO_FRAME && len > 9) {
                     long pts = ((long) getInt(buf, 0) << 32) | (getInt(buf, 4) & 0xFFFFFFFFL);
                     boolean key = (buf[8] & 1) != 0;

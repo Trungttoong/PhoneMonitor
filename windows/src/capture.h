@@ -34,10 +34,12 @@ public:
     int pitch() const { return width * 4; }
 
     ID3D11Device* device() const { return dev_.Get(); }
-    int width = 0, height = 0;
-    RECT desktopRect{};
+    int width = 0, height = 0; // native (unrotated) frame size
+    int rotation = 0;          // Windows display rotation of this output: 0/90/180/270
+    RECT desktopRect{};        // desktop coordinates (rotated), used for touch mapping
 
 private:
+    POINT toNative(int x, int y) const; // output-relative desktop point -> native frame pixel
     void blendCursor(uint32_t* buf, int bufPitchPx, int originX, int originY, int w, int h) const;
     Microsoft::WRL::ComPtr<ID3D11Device> dev_;
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> ctx_;

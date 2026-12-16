@@ -115,9 +115,13 @@ bool DesktopCapture::init(const std::wstring& gdiName) {
     if (FAILED(out1->DuplicateOutput(dev_.Get(), &dup_))) return false;
     DXGI_OUTDUPL_DESC dd{};
     dup_->GetDesc(&dd);
-    // Note: rotated outputs are delivered unrotated (native orientation) by DXGI.
+    // ModeDesc is the rotated (desktop) size, but the acquired texture is in native (unrotated) orientation;
+    // keep width/height = native texture size. The phone rotates on display.
+    rotation = dd.Rotation == DXGI_MODE_ROTATION_ROTATE90 ? 90 : dd.Rotation == DXGI_MODE_ROTATION_ROTATE180 ? 180
+             : dd.Rotation == DXGI_MODE_ROTATION_ROTATE270 ? 270 : 0;
     width = (int)dd.ModeDesc.Width;
     height = (int)dd.ModeDesc.Height;
+    if (rotation == 90 || rotation == 270) std::swap(width, height);
 
     D3D11_TEXTURE2D_DESC td{};
     td.Width = width;
@@ -168,14 +172,29 @@ int DesktopCapture::next(int timeoutMs) {
     return haveDesktop_ && changed ? 1 : 0;
 }
 
+POINT DesktopCapture::toNative(int x, int y) const {
+    const int wr = desktopRect.right - desktopRect.left, hr = desktopRect.bottom - desktopRect.top;
+    switch (rotation) {
+    case 90: return {y, wr - 1 - x};
+    case 180: return {wr - 1 - x, hr - 1 - y};
+    case 270: return {hr - 1 - y, x};
+    default: return {x, y};
+    }
+}
+
 void DesktopCapture::copyTo(ID3D11Texture2D* dst, UINT sub) {
     ctx_->CopySubresourceRegion(dst, sub, 0, 0, 0, gpuDesktop_.Get(), 0, nullptr);
     if (!ptrVisible_ || ptrShape_.empty()) return;
 
-    int ph = (int)ptrInfo_.Height;
+    int pw = (int)ptrInfo_.Width, ph = (int)ptrInfo_.Height;
     if (ptrInfo_.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME) ph /= 2;
-    int x0 = std::max(0, (int)ptrPos_.x), y0 = std::max(0, (int)ptrPos_.y);
-    int x1 = std::min(width, (int)ptrPos_.x + (int)ptrInfo_.Width), y1 = std::min(height, (int)ptrPos_.y + ph);
+    // bounding box of the cursor in native frame coordinates
+    POINT c[4] = {toNative(ptrPos_.x, ptrPos_.y), toNative(ptrPos_.x + pw - 1, ptrPos_.y),
+                  toNative(ptrPos_.x, ptrPos_.y + ph - 1), toNative(ptrPos_.x + pw - 1, ptrPos_.y + ph - 1)};
+    int x0 = c[0].x, x1 = c[0].x, y0 = c[0].y, y1 = c[0].y;
+    for (auto& q : c) { x0 = std::min(x0, (int)q.x); x1 = std::max(x1, (int)q.x); y0 = std::min(y0, (int)q.y); y1 = std::max(y1, (int)q.y); }
+    x0 = std::max(0, x0); y0 = std::max(0, y0);
+    x1 = std::min(width, x1 + 1); y1 = std::min(height, y1 + 1);
     if (x1 <= x0 || y1 <= y0) return;
     int w = x1 - x0, h = y1 - y0;
 
@@ -227,17 +246,16 @@ const uint8_t* DesktopCapture::readCpu() {
     return cpu_.data();
 }
 
-// buf covers the screen rectangle [originX, originX+w) x [originY, originY+h)
+// buf covers the native frame rectangle [ox, ox+w) x [oy, oy+h)
 void DesktopCapture::blendCursor(uint32_t* buf, int pitchPx, int ox, int oy, int w, int h) const {
     const int pw = (int)ptrInfo_.Width;
     int ph = (int)ptrInfo_.Height;
     if (ptrInfo_.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME) ph /= 2;
     for (int y = 0; y < ph; y++) {
-        int dy = ptrPos_.y + y - oy;
-        if (dy < 0 || dy >= h) continue;
         for (int x = 0; x < pw; x++) {
-            int dx = ptrPos_.x + x - ox;
-            if (dx < 0 || dx >= w) continue;
+            POINT n = toNative(ptrPos_.x + x, ptrPos_.y + y);
+            int dx = n.x - ox, dy = n.y - oy;
+            if (dx < 0 || dx >= w || dy < 0 || dy >= h) continue;
             uint32_t& d = buf[(size_t)dy * pitchPx + dx];
             switch (ptrInfo_.Type) {
             case DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR: {

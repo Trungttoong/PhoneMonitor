@@ -89,15 +89,25 @@ bool VirtualDisplay::open() {
 std::wstring VirtualDisplay::create(uint32_t w, uint32_t h, uint32_t hz) {
     if (!open()) return {};
     destroy();
-    // Remove a stale display with our GUID (e.g. previous crash)
-    RemoveParams rp{PHONE_MONITOR_GUID};
-    ioctl(h_, IOCTL_REMOVE_VIRTUAL_DISPLAY, &rp, sizeof(rp), nullptr, 0);
+    // The driver only exposes landscape modes. Portrait = landscape display + Windows rotation (like
+    // "Display orientation: Portrait" in Settings). Separate monitor identity per orientation so Windows
+    // does not re-apply a stored mode of the other orientation.
+    const bool portrait = h > w;
+    const uint32_t nw = portrait ? h : w, nh = portrait ? w : h; // native (landscape) mode
+    GUID guids[2] = {PHONE_MONITOR_GUID, PHONE_MONITOR_GUID};
+    guids[1].Data4[7] ^= 0x01;
+    const GUID guid = guids[portrait ? 1 : 0];
+    for (const GUID& g : guids) {
+        RemoveParams rp{g};
+        ioctl(h_, IOCTL_REMOVE_VIRTUAL_DISPLAY, &rp, sizeof(rp), nullptr, 0);
+    }
+    guid_ = guid;
 
     AddParams p{};
-    p.Width = w;
-    p.Height = h;
+    p.Width = nw;
+    p.Height = nh;
     p.RefreshRate = hz * 1000; // millihertz
-    p.MonitorGuid = PHONE_MONITOR_GUID;
+    p.MonitorGuid = guid;
     strncpy_s(p.DeviceName, "PhoneMonitor", 13);
     strncpy_s(p.SerialNumber, "PM-0001", 13);
     AddOut out{};
@@ -123,18 +133,23 @@ std::wstring VirtualDisplay::create(uint32_t w, uint32_t h, uint32_t hz) {
     std::wstring name;
     for (int i = 0; i < 40 && !gdiNameForTarget(out, name); i++) Sleep(100);
     if (!name.empty()) {
-        // Windows CCD often restores the last-used resolution for this GUID instead of the new requested mode.
-        // Explicitly switch the display to w x h @ hz.
-        DEVMODEW dm{};
-        dm.dmSize = sizeof(dm);
-        dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
-        dm.dmPelsWidth = w;
-        dm.dmPelsHeight = h;
-        dm.dmDisplayFrequency = hz;
-        LONG r = ChangeDisplaySettingsExW(name.c_str(), &dm, nullptr, CDS_UPDATEREGISTRY, nullptr);
-        if (r != DISP_CHANGE_SUCCESSFUL) {
-            dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
-            ChangeDisplaySettingsExW(name.c_str(), &dm, nullptr, CDS_UPDATEREGISTRY, nullptr);
+        const DWORD orient = portrait ? DMDO_90 : DMDO_DEFAULT;
+        DEVMODEW cur{};
+        cur.dmSize = sizeof(cur);
+        bool ok = EnumDisplaySettingsW(name.c_str(), ENUM_CURRENT_SETTINGS, &cur) && cur.dmPelsWidth == w &&
+                  cur.dmPelsHeight == h && cur.dmDisplayOrientation == orient;
+        if (!ok) {
+            DEVMODEW dm{};
+            dm.dmSize = sizeof(dm);
+            dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYORIENTATION | DM_DISPLAYFREQUENCY;
+            dm.dmPelsWidth = w;  // rotated (desktop) size
+            dm.dmPelsHeight = h;
+            dm.dmDisplayOrientation = orient;
+            dm.dmDisplayFrequency = hz;
+            if (ChangeDisplaySettingsExW(name.c_str(), &dm, nullptr, CDS_UPDATEREGISTRY, nullptr) != DISP_CHANGE_SUCCESSFUL) {
+                dm.dmFields &= ~DM_DISPLAYFREQUENCY;
+                ChangeDisplaySettingsExW(name.c_str(), &dm, nullptr, CDS_UPDATEREGISTRY, nullptr);
+            }
         }
     }
     return name;
@@ -144,7 +159,7 @@ void VirtualDisplay::destroy() {
     stopPing_ = true;
     if (ping_.joinable()) ping_.join();
     if (created_ && h_ != INVALID_HANDLE_VALUE) {
-        RemoveParams rp{PHONE_MONITOR_GUID};
+        RemoveParams rp{guid_};
         ioctl(h_, IOCTL_REMOVE_VIRTUAL_DISPLAY, &rp, sizeof(rp), nullptr, 0);
     }
     created_ = false;
