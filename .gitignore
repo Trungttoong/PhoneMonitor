@@ -1,0 +1,20 @@
+# Build outputs
+windows/build/
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+dist/
+release/
+
+# Downloaded dependencies (setup.ps1 fetches them)
+third_party/
+
+# Signing secrets - NEVER commit, back them up privately
+android/release.keystore
+android/keystore.properties
+*.jks
+
+# Test artifacts
+scripts/test/*.h264
+scripts/test/*.log
