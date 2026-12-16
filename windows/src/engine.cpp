@@ -111,15 +111,7 @@ struct Engine::Session {
 
     Session(Engine& en, Connection& c, int w, int h, int hz) : e(en), conn(c), phoneW(w), phoneH(h), phoneHz(hz) {}
 
-    void targetSize(int& w, int& h) const {
-        if (s.resHeight <= 0 || s.resHeight >= phoneH) {
-            w = phoneW; h = phoneH;
-        } else {
-            h = s.resHeight & ~1;
-            w = ((int)std::lround((double)phoneW * h / phoneH) + 7) & ~7;
-        }
-        if (s.orientation != 0) std::swap(w, h);
-    }
+    void targetSize(int& w, int& h) const { resolveResolution(s, phoneW, phoneH, w, h); }
 
     bool buildDisplay() {
         enc.close(); // encoder may hold textures of the capture device

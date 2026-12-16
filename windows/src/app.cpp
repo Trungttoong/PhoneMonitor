@@ -361,21 +361,53 @@ void drawSettings(const PhoneInfo& ph) {
     }
 
     // resolution
-    static const int heights[] = {0, 1440, 1080, 900, 720};
-    static const char* resNames[] = {"Gốc", "1440p", "1080p", "900p", "720p"};
-    int resSel = 0;
-    for (int i = 0; i < 5; i++) if (heights[i] == g_set.resHeight) resSel = i;
-    bool resDis[5] = {};
+    static const int heights[] = {0, 1440, 1080, 900, 720, -1};
+    static const char* resNames[] = {"Gốc", "1440p", "1080p", "900p", "720p", "Tùy chỉnh"};
+    int resSel = 2;
+    for (int i = 0; i < 6; i++) if (heights[i] == g_set.resHeight) resSel = i;
+    bool resDis[6] = {};
     for (int i = 1; i < 5; i++) resDis[i] = ph.h > 0 && heights[i] >= ph.h;
     char resHint[64] = "";
-    if (ph.h > 0) {
-        int h = (g_set.resHeight <= 0 || g_set.resHeight >= ph.h) ? ph.h : g_set.resHeight;
-        int w = (g_set.resHeight <= 0 || g_set.resHeight >= ph.h) ? ph.w : (((int)std::lround((double)ph.w * h / ph.h) + 7) & ~7);
-        if (g_set.orientation != 0) std::swap(w, h);
+    if (ph.h > 0 || g_set.resHeight < 0) {
+        int w, h;
+        resolveResolution(g_set, ph.w > 0 ? ph.w : 1920, ph.h > 0 ? ph.h : 1080, w, h);
         snprintf(resHint, sizeof(resHint), "  %d x %d", w, h);
     }
     label("Độ phân giải", resHint);
-    if (segmented("res", &resSel, resNames, 5, resDis)) { g_set.resHeight = heights[resSel]; applySettings(); }
+    if (segmented("res", &resSel, resNames, 6, resDis)) { g_set.resHeight = heights[resSel]; applySettings(); }
+
+    if (g_set.resHeight < 0) {
+        // custom W x H (landscape basis), applied with a button so typing does not rebuild the display
+        static int cw = 0, ch = 0;
+        static bool keepAspect = true, init = false;
+        if (!init) { cw = g_set.customW; ch = g_set.customH; init = true; }
+        const double aspect = ph.h > 0 ? (double)ph.w / ph.h : 16.0 / 9.0;
+        float half = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x * 2 - ImGui::CalcTextSize("x").x) / 2;
+        ImGui::SetNextItemWidth(half);
+        if (ImGui::InputInt("##cw", &cw, 8, 64) && keepAspect) ch = (int)(cw / aspect + 0.5);
+        ImGui::SameLine();
+        ImGui::TextUnformatted("x");
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(half);
+        if (ImGui::InputInt("##ch", &ch, 2, 36) && keepAspect) cw = (int)(ch * aspect + 0.5);
+        cw = std::clamp(cw, 640, 4096);
+        ch = std::clamp(ch, 360, 4096);
+        if (ImGui::Checkbox("Giữ tỉ lệ màn điện thoại", &keepAspect) && keepAspect) ch = (int)(cw / aspect + 0.5);
+        ImGui::SameLine();
+        bool dirty = cw != g_set.customW || ch != g_set.customH;
+        if (!dirty) ImGui::BeginDisabled();
+        float bw = 90 * g_scale;
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.f, ImGui::GetContentRegionAvail().x - bw));
+        if (ImGui::Button("Áp dụng", ImVec2(bw, 0))) {
+            g_set.customW = cw;
+            g_set.customH = ch;
+            applySettings();
+        }
+        if (!dirty) ImGui::EndDisabled();
+        ImGui::PushStyleColor(ImGuiCol_Text, MUTED);
+        ImGui::TextWrapped("Nhập theo chiều ngang (rộng x cao). Khác tỉ lệ điện thoại thì sẽ có viền đen.");
+        ImGui::PopStyleColor();
+    }
 
     // fps
     static const int fpsVals[] = {30, 60, 90, 120};
