@@ -5,7 +5,7 @@
 // Every message: [u8 type][u32 length BE][payload]
 namespace proto {
 
-constexpr uint16_t VERSION = 7;
+constexpr uint16_t VERSION = 8;
 constexpr uint16_t LOCAL_PORT = 27183;
 constexpr const char* SOCKET_NAME = "phonemonitor"; // Android localabstract socket
 
@@ -18,6 +18,7 @@ constexpr uint8_t MSG_FRAME_ACK = 0x04; // u64 pts_us of a frame the phone just 
 // pc -> phone
 constexpr uint8_t MSG_VIDEO_CONFIG = 0x10; // u8 codec (0=h264,1=hevc), u32 w, u32 h, u8 orient (0=land,1=port,2=port180)
 constexpr uint8_t MSG_VIDEO_FRAME = 0x11;  // u64 pts_us, u8 flags (1=key), data (Annex-B)
+constexpr uint8_t MSG_PC_HELLO = 0x12;     // empty: PC (re)started on an open AOA stream, phone replies with HELLO
 
 constexpr uint8_t TOUCH_DOWN = 0;
 constexpr uint8_t TOUCH_MOVE = 1;

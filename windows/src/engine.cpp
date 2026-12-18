@@ -402,6 +402,7 @@ void Engine::threadMain() {
     std::string lastAoaMsg;
     int lastTransport = -1;
     int aoaDriverMisses = 0;
+    int aoaHelloFails = 0;
     bool aoaFallback = false; // AOA chosen but driver missing -> stream over ADB meanwhile
 
     auto setupDevice = [&]() -> bool {
@@ -485,6 +486,8 @@ void Engine::threadMain() {
             lastAoaMsg.clear();
             if (!model.empty()) { std::lock_guard<std::mutex> lk(m_); phone_.model = model; }
             log("Đã mở USB Accessory (AOA): %s", model.empty() ? "Android" : model.c_str());
+            aoa->drainInput();
+            aoa->send(proto::MSG_PC_HELLO, nullptr, 0);
             state_ = EngineState::Connecting;
             conn = std::move(aoa);
         } else {
@@ -545,6 +548,25 @@ void Engine::threadMain() {
             }
         }
         if (!ok) {
+            if (tr == 1 && ++aoaHelloFails >= 2) {
+                aoaHelloFails = 0;
+                conn->close();
+                // App not running on the phone (e.g. just reinstalled). AOA mode still exposes ADB if
+                // USB debugging is on, so use it only to launch the app; otherwise ask the user.
+                std::string out;
+                if (!adbInited) adbInited = adb.init(L"", L"");
+                if (adbInited && adb.run(L"get-state", &out, 5000) == 0 && out.rfind("device", 0) == 0) {
+                    log("App trên điện thoại chưa chạy -> mở app qua ADB");
+                    adb.run(L"shell am start -n com.phonemonitor/.MainActivity", nullptr, 10000);
+                    Sleep(1500);
+                    adb.run(L"kill-server", nullptr, 5000); // release the device for libusb
+                    adbInited = false;
+                } else {
+                    log("App trên điện thoại chưa chạy -> hãy mở app PhoneMonitor trên điện thoại (bấm OK nếu hỏi quyền USB)");
+                }
+                for (int i = 0; i < 20 && !stop_; i++) Sleep(100);
+                continue;
+            }
             conn->close();
             if (tr == 0 && ++failures % 10 == 0) deviceReady = false;
             for (int i = 0; i < 3 && !stop_; i++) Sleep(100);
@@ -552,6 +574,7 @@ void Engine::threadMain() {
         }
         conn->setRecvTimeout(0);
         failures = 0;
+        aoaHelloFails = 0;
         mismatchCount = 0;
         log("Đã kết nối (%s): %dx%d @%dHz", tr == 1 ? "AOA" : "ADB", w, h, hz);
         state_ = EngineState::Streaming;

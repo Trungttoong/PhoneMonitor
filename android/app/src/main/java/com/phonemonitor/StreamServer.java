@@ -19,7 +19,8 @@ import java.util.concurrent.LinkedBlockingQueue;
  * Accepts connections over either:
  *  - ADB localabstract socket ("phonemonitor"), or
  *  - USB Open Accessory (AOA) raw bulk stream (ParcelFileDescriptor).
- * Both speak the exact same wire protocol.
+ * Both speak the same wire protocol. Each connection is an independent Session; the
+ * "current" session is the one that last delivered video, and ACK/touch go back to it.
  */
 final class StreamServer implements VideoDecoder.Listener {
     private static final String TAG = "PM.Server";
@@ -40,17 +41,24 @@ final class StreamServer implements VideoDecoder.Listener {
         return instance;
     }
 
+    private static final class Session {
+        final String kind;
+        final OutputStream os;
+        final Closeable closeable;
+        Session(String kind, OutputStream os, Closeable c) { this.kind = kind; this.os = os; this.closeable = c; }
+    }
+
     private final VideoDecoder decoder = new VideoDecoder(this);
     private final LinkedBlockingQueue<byte[]> sendQueue = new LinkedBlockingQueue<>();
     private volatile Ui ui;
-    private volatile OutputStream outStream;
-    private volatile Closeable activeConn;
+    private volatile Session current;
     private volatile ParcelFileDescriptor activeAoa;
-    private volatile boolean connected;
+    private volatile Runnable aoaReopener;
 
     void setUi(Ui u) { ui = u; }
+    void setAoaReopener(Runnable r) { aoaReopener = r; }
     VideoDecoder decoder() { return decoder; }
-    boolean isConnected() { return connected; }
+    boolean isConnected() { return current != null; }
     boolean isAoaActive() { return activeAoa != null; }
 
     private void start() {
@@ -94,14 +102,18 @@ final class StreamServer implements VideoDecoder.Listener {
     }
 
     synchronized void connectAoa(ParcelFileDescriptor pfd) {
-        disconnectAoa();
-        closeQuiet(activeConn);
+        if (activeAoa != null) return;
         activeAoa = pfd;
         Thread t = new Thread(() -> {
             FileInputStream fis = new FileInputStream(pfd.getFileDescriptor());
             FileOutputStream fos = new FileOutputStream(pfd.getFileDescriptor());
-            handleStream(new AoaInputStream(fis), fos, pfd, "AOA");
-            if (activeAoa == pfd) activeAoa = null;
+            boolean detached = handleStream(new AoaInputStream(fis), fos, pfd, "AOA");
+            synchronized (StreamServer.this) {
+                if (activeAoa == pfd) activeAoa = null;
+            }
+            // stream broke (e.g. PC app restarted mid-message): reopen the accessory to resync
+            Runnable r = aoaReopener;
+            if (!detached && r != null) r.run();
         }, "pm-aoa");
         t.setDaemon(true);
         t.start();
@@ -124,47 +136,73 @@ final class StreamServer implements VideoDecoder.Listener {
         while (true) {
             try {
                 LocalSocket s = server.accept();
-                handleStream(new BufferedInputStream(s.getInputStream(), 1 << 20), s.getOutputStream(), s, "ADB");
+                // each ADB client gets its own thread so an idle AOA/ADB session never blocks another
+                Thread t = new Thread(() -> {
+                    try {
+                        handleStream(new BufferedInputStream(s.getInputStream(), 1 << 20), s.getOutputStream(), s, "ADB");
+                    } catch (IOException e) {
+                        closeQuiet(s);
+                    }
+                }, "pm-adb");
+                t.setDaemon(true);
+                t.start();
             } catch (IOException e) {
                 Log.w(TAG, "accept failed", e);
             }
         }
     }
 
-    private void handleStream(InputStream rawIn, OutputStream os, Closeable closeable, String kind) {
-        activeConn = closeable;
-        outStream = os;
-        sendQueue.clear();
+    private void sendHello(OutputStream os) throws IOException {
+        Ui u = ui;
+        int[] d = u != null ? u.displayInfo() : new int[]{1920, 1080, 60000, 320};
+        byte[] hello = new byte[5 + 18];
+        hello[0] = Protocol.MSG_HELLO;
+        putInt(hello, 1, 18);
+        hello[5] = (byte) (Protocol.VERSION >> 8);
+        hello[6] = (byte) Protocol.VERSION;
+        putInt(hello, 7, d[0]);
+        putInt(hello, 11, d[1]);
+        putInt(hello, 15, d[2]);
+        putInt(hello, 19, d[3]);
+        synchronized (os) {
+            os.write(hello);
+            os.flush();
+        }
+    }
+
+    private void makeCurrent(Session sess) {
+        if (current != sess) {
+            current = sess;
+            sendQueue.clear();
+            Log.i(TAG, "active session: " + sess.kind);
+            Ui u = ui;
+            if (u != null) u.onConnected(true);
+        }
+    }
+
+    /** @return true if the stream ended normally (cable detached / closed), false on protocol error */
+    private boolean handleStream(InputStream rawIn, OutputStream os, Closeable closeable, String kind) {
+        Session sess = new Session(kind, os, closeable);
         Thread.currentThread().setPriority(Thread.MAX_PRIORITY);
         Log.i(TAG, "connected via " + kind);
+        boolean clean = true;
         try {
-            Ui u = ui;
-            int[] d = u != null ? u.displayInfo() : new int[]{1920, 1080, 60000, 320};
-            byte[] hello = new byte[5 + 18];
-            hello[0] = Protocol.MSG_HELLO;
-            putInt(hello, 1, 18);
-            hello[5] = (byte) (Protocol.VERSION >> 8);
-            hello[6] = (byte) Protocol.VERSION;
-            putInt(hello, 7, d[0]);
-            putInt(hello, 11, d[1]);
-            putInt(hello, 15, d[2]);
-            putInt(hello, 19, d[3]);
-            synchronized (os) {
-                os.write(hello);
-                os.flush();
-            }
-            connected = true;
-            if (ui != null) ui.onConnected(true);
-
+            sendHello(os);
             DataInputStream in = new DataInputStream(rawIn);
             byte[] buf = new byte[1 << 20];
             while (true) {
                 int type = in.readUnsignedByte();
                 int len = in.readInt();
-                if (len < 0 || len > (64 << 20)) throw new IOException("bad length " + len);
+                if (len < 0 || len > (16 << 20)) throw new IOException("bad length " + len);
+                if (type != Protocol.MSG_VIDEO_CONFIG && type != Protocol.MSG_VIDEO_FRAME && type != Protocol.MSG_PC_HELLO)
+                    throw new IOException("bad type " + type);
                 if (buf.length < len) buf = new byte[len + (len >> 2)];
                 in.readFully(buf, 0, len);
-                if (type == Protocol.MSG_VIDEO_CONFIG && len >= 9) {
+                if (type == Protocol.MSG_PC_HELLO) {
+                    // PC (re)started on an already-open stream: greet again
+                    sendHello(os);
+                } else if (type == Protocol.MSG_VIDEO_CONFIG && len >= 9) {
+                    makeCurrent(sess);
                     boolean hevc = buf[0] == 1;
                     int w = getInt(buf, 1), h = getInt(buf, 5);
                     int orient = len >= 10 ? (buf[9] & 0xFF) : (h > w ? 1 : 0);
@@ -173,35 +211,37 @@ final class StreamServer implements VideoDecoder.Listener {
                     Ui cu = ui;
                     if (cu != null) cu.onVideoSize(w, h, orient, rot);
                 } else if (type == Protocol.MSG_VIDEO_FRAME && len > 9) {
+                    makeCurrent(sess);
                     long pts = ((long) getInt(buf, 0) << 32) | (getInt(buf, 4) & 0xFFFFFFFFL);
                     boolean key = (buf[8] & 1) != 0;
                     decoder.feed(buf, 9, len - 9, pts, key);
                 }
             }
         } catch (IOException e) {
-            Log.i(TAG, kind + " disconnected: " + e.getMessage());
+            String m = String.valueOf(e.getMessage());
+            clean = !(m.startsWith("bad "));
+            Log.i(TAG, kind + " disconnected: " + m);
         } finally {
-            if (activeConn == closeable) {
-                connected = false;
-                outStream = null;
-                activeConn = null;
+            if (current == sess) {
+                current = null;
                 decoder.release();
                 Ui u = ui;
                 if (u != null) u.onConnected(false);
             }
             closeQuiet(closeable);
         }
+        return clean;
     }
 
     private void sendLoop() {
         while (true) {
             try {
                 byte[] msg = sendQueue.take();
-                OutputStream os = outStream;
-                if (os == null) continue;
-                synchronized (os) {
-                    os.write(msg);
-                    os.flush();
+                Session s = current;
+                if (s == null) continue;
+                synchronized (s.os) {
+                    s.os.write(msg);
+                    s.os.flush();
                 }
             } catch (Exception e) {
                 Log.w(TAG, "send failed", e);
@@ -210,7 +250,7 @@ final class StreamServer implements VideoDecoder.Listener {
     }
 
     void send(byte[] msg) {
-        if (connected) sendQueue.offer(msg);
+        if (current != null) sendQueue.offer(msg);
     }
 
     private long lastIdrRequest;

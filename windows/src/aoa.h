@@ -24,6 +24,8 @@ public:
     void setRecvTimeout(int ms) override { recvTimeoutMs_ = ms; }
     bool send(uint8_t type, const void* a, uint32_t alen, const void* b = nullptr, uint32_t blen = 0) override;
     bool recv(uint8_t& type, std::vector<uint8_t>& payload) override;
+    void drainInput(); // discard stale bytes left from a previous PC session
+    void resetDevice(); // force USB re-enumeration (phone re-launches the app via ACCESSORY_ATTACHED)
 
 private:
     bool readBytes(uint8_t* dst, int len);

@@ -99,6 +99,7 @@ bool AoaConnection::connect(std::string& statusMsg, std::string& modelOut) {
     if (cnt < 0 || !list) { statusMsg = "Không quét được thiết bị USB"; return false; }
 
     bool sawAoaNeedDriver = false;
+    bool sawAoaBusy = false;
     bool sawAndroidNeedDriver = false;
 
     // Pass 1: already in AOA mode (VID 0x18D1, PID 0x2D00..0x2D05)
@@ -110,14 +111,22 @@ bool AoaConnection::connect(std::string& statusMsg, std::string& modelOut) {
         libusb_device_handle* h = nullptr;
         int r = libusb_open(list[i], &h);
         if (r != 0) {
-            if (r == LIBUSB_ERROR_NOT_SUPPORTED || r == LIBUSB_ERROR_ACCESS) sawAoaNeedDriver = true;
+            if (r == LIBUSB_ERROR_NOT_SUPPORTED) sawAoaNeedDriver = true;
+            else sawAoaBusy = true; // ACCESS / BUSY: another program (adb, spacedesk) holds the device
             continue;
         }
         int iface = -1;
         uint8_t in = 0, out = 0;
-        if (!findBulkEndpoints(list[i], iface, in, out) || libusb_claim_interface(h, iface) != 0) {
+        if (!findBulkEndpoints(list[i], iface, in, out)) {
             libusb_close(h);
             sawAoaNeedDriver = true;
+            continue;
+        }
+        int cr = libusb_claim_interface(h, iface);
+        if (cr != 0) {
+            libusb_close(h);
+            if (cr == LIBUSB_ERROR_NOT_SUPPORTED || cr == LIBUSB_ERROR_NOT_FOUND) sawAoaNeedDriver = true;
+            else sawAoaBusy = true;
             continue;
         }
         if (d.iProduct) {
@@ -137,7 +146,7 @@ bool AoaConnection::connect(std::string& statusMsg, std::string& modelOut) {
     // Pass 2: switch an attached Android phone into AOA mode (never re-switch a device already in AOA mode,
     // that would make the phone re-enumerate in a loop)
     bool switched = false;
-    for (ssize_t i = 0; i < cnt && !sawAoaNeedDriver; i++) {
+    for (ssize_t i = 0; i < cnt && !sawAoaNeedDriver && !sawAoaBusy; i++) {
         libusb_device_descriptor d{};
         if (libusb_get_device_descriptor(list[i], &d) != 0) continue;
         if (!isAndroidVid(d.idVendor)) continue;
@@ -168,7 +177,9 @@ bool AoaConnection::connect(std::string& statusMsg, std::string& modelOut) {
     }
 
     libusb_free_device_list(list, 1);
-    if (sawAoaNeedDriver) {
+    if (sawAoaBusy) {
+        statusMsg = "Cổng USB AOA đang bị chương trình khác giữ (adb / spacedesk), đang thử lại...";
+    } else if (sawAoaNeedDriver) {
         needDriver = true;
         statusMsg = "Điện thoại đã ở chế độ AOA nhưng Windows chưa có driver WinUSB cho 'Android Accessory Interface' (cài 1 lần bằng Zadig)";
     } else if (switched) {
@@ -201,6 +212,29 @@ bool AoaConnection::send(uint8_t type, const void* a, uint32_t alen, const void*
         off += (uint32_t)sent;
     }
     return true;
+}
+
+void AoaConnection::resetDevice() {
+    std::lock_guard<std::mutex> lk(sendMutex_);
+    if (!dev_) return;
+    if (iface_ >= 0) libusb_release_interface(dev_, iface_);
+    libusb_reset_device(dev_);
+    libusb_close(dev_);
+    dev_ = nullptr;
+    iface_ = -1;
+    closed_ = true;
+}
+
+void AoaConnection::drainInput() {
+    if (!dev_) return;
+    std::vector<uint8_t> tmp(16384);
+    for (int i = 0; i < 50; i++) {
+        int got = 0;
+        int r = libusb_bulk_transfer(dev_, epIn_, tmp.data(), (int)tmp.size(), &got, 30);
+        if (r != 0 || got <= 0) break;
+    }
+    rxBuf_.clear();
+    rxPos_ = 0;
 }
 
 bool AoaConnection::readBytes(uint8_t* dst, int len) {

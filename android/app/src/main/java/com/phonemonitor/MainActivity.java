@@ -95,6 +95,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, St
             registerReceiver(usbReceiver, filter);
         }
         checkAccessory(getIntent());
+        server.setAoaReopener(() -> root.postDelayed(() -> checkAccessory(null), 300));
     }
 
     @Override
