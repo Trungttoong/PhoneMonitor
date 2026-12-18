@@ -324,6 +324,16 @@ ImVec4 latencyColor(float ms) { return ms <= 0 ? MUTED : ms < 35 ? GOOD : ms < 7
 
 // ---------------------------------------------------------------- main UI
 void drawSettings(const PhoneInfo& ph) {
+    sectionTitle("KẾT NỐI");
+    int tr = g_set.transport;
+    const char* trs[] = {"ADB (USB-C)", "USB trực tiếp (AOA)"};
+    if (segmented("transport", &tr, trs, 2)) { g_set.transport = tr; applySettings(); }
+    if (tr == 1) {
+        ImGui::PushStyleColor(ImGuiCol_Text, MUTED);
+        ImGui::TextWrapped("Truyền USB thô bỏ qua ADB. Nếu Windows chưa tự nhận driver WinUSB cho thiết bị AOA, dùng Zadig cài WinUSB.");
+        ImGui::PopStyleColor();
+    }
+
     sectionTitle("HIỂN THỊ");
     label("Chế độ");
     int mode = g_set.extend ? 0 : 1;

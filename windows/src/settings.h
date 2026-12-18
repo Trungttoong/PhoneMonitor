@@ -5,6 +5,7 @@ enum class LatencyMode { Ultra = 0, Balanced = 1, Quality = 2 };
 enum class InputMode { Touch = 0, Mouse = 1, None = 2 };
 
 struct Settings {
+    int transport = 0;           // 0 = ADB (USB-C), 1 = AOA (Raw USB)
     bool extend = true;          // extend (virtual monitor) vs mirror
     int orientation = 0;         // 0 = landscape, 1 = portrait, 2 = portrait 180°
     int mirrorDisplay = -1;      // index in listMonitors(), -1 = primary

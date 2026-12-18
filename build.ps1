@@ -2,7 +2,7 @@
 # First time on a new PC: run setup.ps1
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
-$version = '1.0.1'
+$version = '1.1.0'
 $sdk = if ($env:ANDROID_HOME) { $env:ANDROID_HOME } else { "$env:LOCALAPPDATA\Android\Sdk" }
 if (-not $env:JAVA_HOME) {
     $jdk = Get-ChildItem "C:\Program Files\Eclipse Adoptium" -Directory -ErrorAction SilentlyContinue | Where-Object Name -like 'jdk-17*' | Select-Object -First 1
@@ -36,6 +36,7 @@ Copy-Item "$root\windows\build\Release\PhoneMonitor.exe" $dist -Force
 foreach ($pattern in 'avcodec-*.dll', 'avutil-*.dll', 'swscale-*.dll', 'swresample-*.dll') {
     Copy-Item "$root\third_party\ffmpeg\bin\$pattern" $dist -Force
 }
+Copy-Item "$root\third_party\libusb\VS2022\MS64\dll\libusb-1.0.dll" $dist -Force
 Copy-Item "$root\android\app\build\outputs\apk\release\app-release.apk" "$dist\PhoneMonitor.apk" -Force
 foreach ($f in 'adb.exe', 'AdbWinApi.dll', 'AdbWinUsbApi.dll') {
     if (-not (Test-Path "$dist\$f")) { Copy-Item "$sdk\platform-tools\$f" $dist -Force }

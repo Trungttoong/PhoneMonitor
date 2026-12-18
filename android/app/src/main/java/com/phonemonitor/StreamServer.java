@@ -2,18 +2,24 @@ package com.phonemonitor;
 
 import android.net.LocalServerSocket;
 import android.net.LocalSocket;
+import android.os.ParcelFileDescriptor;
 import android.util.Log;
 
 import java.io.BufferedInputStream;
+import java.io.Closeable;
 import java.io.DataInputStream;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.concurrent.LinkedBlockingQueue;
 
 /**
- * Listens on the abstract unix socket "phonemonitor". The PC reaches it via
- * `adb forward tcp:27183 localabstract:phonemonitor` over the USB-C cable.
- * Process-wide singleton so the socket survives activity recreation.
+ * Accepts connections over either:
+ *  - ADB localabstract socket ("phonemonitor"), or
+ *  - USB Open Accessory (AOA) raw bulk stream (ParcelFileDescriptor).
+ * Both speak the exact same wire protocol.
  */
 final class StreamServer implements VideoDecoder.Listener {
     private static final String TAG = "PM.Server";
@@ -37,12 +43,15 @@ final class StreamServer implements VideoDecoder.Listener {
     private final VideoDecoder decoder = new VideoDecoder(this);
     private final LinkedBlockingQueue<byte[]> sendQueue = new LinkedBlockingQueue<>();
     private volatile Ui ui;
-    private volatile LocalSocket client;
+    private volatile OutputStream outStream;
+    private volatile Closeable activeConn;
+    private volatile ParcelFileDescriptor activeAoa;
     private volatile boolean connected;
 
     void setUi(Ui u) { ui = u; }
     VideoDecoder decoder() { return decoder; }
     boolean isConnected() { return connected; }
+    boolean isAoaActive() { return activeAoa != null; }
 
     private void start() {
         Thread t = new Thread(this::acceptLoop, "pm-accept");
@@ -51,6 +60,57 @@ final class StreamServer implements VideoDecoder.Listener {
         Thread s = new Thread(this::sendLoop, "pm-send");
         s.setDaemon(true);
         s.start();
+    }
+
+    /** Android's f_accessory driver requires every read() to use a 16 KB buffer. */
+    private static final class AoaInputStream extends InputStream {
+        private final FileInputStream raw;
+        private final byte[] buf = new byte[16384];
+        private int pos, len;
+
+        AoaInputStream(FileInputStream raw) { this.raw = raw; }
+
+        private boolean refill() throws IOException {
+            pos = 0;
+            len = raw.read(buf, 0, buf.length);
+            return len > 0;
+        }
+
+        @Override
+        public int read() throws IOException {
+            if (pos >= len && !refill()) return -1;
+            return buf[pos++] & 0xFF;
+        }
+
+        @Override
+        public int read(byte[] b, int off, int count) throws IOException {
+            if (count == 0) return 0;
+            if (pos >= len && !refill()) return -1;
+            int n = Math.min(count, len - pos);
+            System.arraycopy(buf, pos, b, off, n);
+            pos += n;
+            return n;
+        }
+    }
+
+    synchronized void connectAoa(ParcelFileDescriptor pfd) {
+        disconnectAoa();
+        closeQuiet(activeConn);
+        activeAoa = pfd;
+        Thread t = new Thread(() -> {
+            FileInputStream fis = new FileInputStream(pfd.getFileDescriptor());
+            FileOutputStream fos = new FileOutputStream(pfd.getFileDescriptor());
+            handleStream(new AoaInputStream(fis), fos, pfd, "AOA");
+            if (activeAoa == pfd) activeAoa = null;
+        }, "pm-aoa");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    synchronized void disconnectAoa() {
+        ParcelFileDescriptor p = activeAoa;
+        activeAoa = null;
+        closeQuiet(p);
     }
 
     private void acceptLoop() {
@@ -64,17 +124,19 @@ final class StreamServer implements VideoDecoder.Listener {
         while (true) {
             try {
                 LocalSocket s = server.accept();
-                handle(s);
+                handleStream(new BufferedInputStream(s.getInputStream(), 1 << 20), s.getOutputStream(), s, "ADB");
             } catch (IOException e) {
                 Log.w(TAG, "accept failed", e);
             }
         }
     }
 
-    private void handle(LocalSocket s) {
-        client = s;
+    private void handleStream(InputStream rawIn, OutputStream os, Closeable closeable, String kind) {
+        activeConn = closeable;
+        outStream = os;
         sendQueue.clear();
         Thread.currentThread().setPriority(Thread.MAX_PRIORITY);
+        Log.i(TAG, "connected via " + kind);
         try {
             Ui u = ui;
             int[] d = u != null ? u.displayInfo() : new int[]{1920, 1080, 60000, 320};
@@ -87,13 +149,14 @@ final class StreamServer implements VideoDecoder.Listener {
             putInt(hello, 11, d[1]);
             putInt(hello, 15, d[2]);
             putInt(hello, 19, d[3]);
-            OutputStream os = s.getOutputStream();
-            os.write(hello);
-            os.flush();
+            synchronized (os) {
+                os.write(hello);
+                os.flush();
+            }
             connected = true;
             if (ui != null) ui.onConnected(true);
 
-            DataInputStream in = new DataInputStream(new BufferedInputStream(s.getInputStream(), 1 << 20));
+            DataInputStream in = new DataInputStream(rawIn);
             byte[] buf = new byte[1 << 20];
             while (true) {
                 int type = in.readUnsignedByte();
@@ -105,7 +168,6 @@ final class StreamServer implements VideoDecoder.Listener {
                     boolean hevc = buf[0] == 1;
                     int w = getInt(buf, 1), h = getInt(buf, 5);
                     int orient = len >= 10 ? (buf[9] & 0xFF) : (h > w ? 1 : 0);
-                    // PC display is rotated by rot*90 (Windows portrait); rotate back on the phone
                     int rot = len >= 11 ? (buf[10] & 3) * 90 : 0;
                     decoder.setConfig(hevc, w, h, rot);
                     Ui cu = ui;
@@ -117,14 +179,17 @@ final class StreamServer implements VideoDecoder.Listener {
                 }
             }
         } catch (IOException e) {
-            Log.i(TAG, "client disconnected: " + e.getMessage());
+            Log.i(TAG, kind + " disconnected: " + e.getMessage());
         } finally {
-            connected = false;
-            client = null;
-            decoder.release();
-            try { s.close(); } catch (IOException ignored) { }
-            Ui u = ui;
-            if (u != null) u.onConnected(false);
+            if (activeConn == closeable) {
+                connected = false;
+                outStream = null;
+                activeConn = null;
+                decoder.release();
+                Ui u = ui;
+                if (u != null) u.onConnected(false);
+            }
+            closeQuiet(closeable);
         }
     }
 
@@ -132,11 +197,12 @@ final class StreamServer implements VideoDecoder.Listener {
         while (true) {
             try {
                 byte[] msg = sendQueue.take();
-                LocalSocket c = client;
-                if (c == null) continue;
-                OutputStream os = c.getOutputStream();
-                os.write(msg);
-                os.flush();
+                OutputStream os = outStream;
+                if (os == null) continue;
+                synchronized (os) {
+                    os.write(msg);
+                    os.flush();
+                }
             } catch (Exception e) {
                 Log.w(TAG, "send failed", e);
             }
@@ -174,6 +240,10 @@ final class StreamServer implements VideoDecoder.Listener {
     public void onFirstFrame() {
         Ui u = ui;
         if (u != null) u.onStreaming();
+    }
+
+    private static void closeQuiet(Closeable c) {
+        if (c != null) try { c.close(); } catch (IOException ignored) { }
     }
 
     static void putInt(byte[] b, int o, int v) {

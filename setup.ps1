@@ -38,6 +38,13 @@ if (-not (Test-Path "$tp\imgui\imgui.cpp")) {
     Expand-Archive "$tp\imgui.zip" $tp -Force; Remove-Item "$tp\imgui.zip"
     Get-ChildItem $tp -Directory -Filter 'imgui-*' | Rename-Item -NewName imgui
 }
+# --- libusb (AOA raw USB)
+if (-not (Test-Path "$tp\libusb\include\libusb.h")) {
+    Write-Host 'Downloading libusb...' -ForegroundColor Cyan
+    New-Item -ItemType Directory -Force "$tp\libusb" | Out-Null
+    Fetch 'https://github.com/libusb/libusb/releases/download/v1.0.30/libusb-1.0.30.7z' "$tp\libusb.7z"
+    tar.exe -xf "$tp\libusb.7z" -C "$tp\libusb"; Remove-Item "$tp\libusb.7z"
+}
 # --- Gradle
 if (-not (Test-Path "$tp\gradle-8.7\bin\gradle.bat")) {
     Write-Host 'Downloading Gradle...' -ForegroundColor Cyan

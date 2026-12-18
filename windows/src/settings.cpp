@@ -27,6 +27,7 @@ Settings loadSettings() {
         int v;
         if (sscanf(line, "%63[^=]=%d", key, &v) != 2) continue;
         if (!strcmp(key, "extend")) s.extend = v != 0;
+        else if (!strcmp(key, "transport")) s.transport = (v == 1) ? 1 : 0;
         else if (!strcmp(key, "orientation")) s.orientation = (v >= 0 && v <= 2) ? v : 0;
         else if (!strcmp(key, "mirrorDisplay")) s.mirrorDisplay = v;
         else if (!strcmp(key, "resHeight")) s.resHeight = v;
@@ -51,9 +52,9 @@ Settings loadSettings() {
 void saveSettings(const Settings& s) {
     FILE* f = _wfopen(settingsPath().c_str(), L"w");
     if (!f) return;
-    fprintf(f, "extend=%d\norientation=%d\nmirrorDisplay=%d\nresHeight=%d\nfps=%d\nbitrateMbps=%d\nlatency=%d\nhevc=%d\ninput=%d\n"
+    fprintf(f, "extend=%d\ntransport=%d\norientation=%d\nmirrorDisplay=%d\nresHeight=%d\nfps=%d\nbitrateMbps=%d\nlatency=%d\nhevc=%d\ninput=%d\n"
                "autostart=%d\nminimizeToTray=%d\nstartMinimized=%d\nconstantFps=%d\ncustomW=%d\ncustomH=%d\n",
-            s.extend, s.orientation, s.mirrorDisplay, s.resHeight, s.fps, s.bitrateMbps, (int)s.latency, s.hevc, (int)s.input,
+            s.extend, s.transport, s.orientation, s.mirrorDisplay, s.resHeight, s.fps, s.bitrateMbps, (int)s.latency, s.hevc, (int)s.input,
             s.autostart, s.minimizeToTray, s.startMinimized, s.constantFps, s.customW, s.customH);
     fclose(f);
 }

@@ -1,10 +1,18 @@
 package com.phonemonitor;
 
 import android.app.Activity;
+import android.app.PendingIntent;
+import android.content.BroadcastReceiver;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.pm.ActivityInfo;
 import android.graphics.Color;
+import android.hardware.usb.UsbAccessory;
+import android.hardware.usb.UsbManager;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.ParcelFileDescriptor;
 import android.util.DisplayMetrics;
 import android.view.Display;
 import android.view.Gravity;
@@ -19,11 +27,29 @@ import android.widget.FrameLayout;
 import android.widget.TextView;
 
 public class MainActivity extends Activity implements SurfaceHolder.Callback, StreamServer.Ui {
+    private static final String ACTION_USB_PERMISSION = "com.phonemonitor.USB_PERMISSION";
+
     private FrameLayout root;
     private SurfaceView surfaceView;
     private TextView status;
     private StreamServer server;
+    private UsbManager usbManager;
     private int videoW, videoH;
+
+    private final BroadcastReceiver usbReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            String act = intent.getAction();
+            if (ACTION_USB_PERMISSION.equals(act)) {
+                UsbAccessory acc = getAccessoryFromIntent(intent);
+                if (acc != null && intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)) {
+                    openAccessory(acc);
+                }
+            } else if (UsbManager.ACTION_USB_ACCESSORY_DETACHED.equals(act)) {
+                server.disconnectAoa();
+            }
+        }
+    };
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -59,6 +85,52 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, St
         server = StreamServer.get();
         server.setUi(this);
         onConnected(server.isConnected());
+
+        usbManager = (UsbManager) getSystemService(Context.USB_SERVICE);
+        IntentFilter filter = new IntentFilter(ACTION_USB_PERMISSION);
+        filter.addAction(UsbManager.ACTION_USB_ACCESSORY_DETACHED);
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(usbReceiver, filter, Context.RECEIVER_EXPORTED);
+        } else {
+            registerReceiver(usbReceiver, filter);
+        }
+        checkAccessory(getIntent());
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        checkAccessory(intent);
+    }
+
+    @SuppressWarnings("deprecation")
+    private static UsbAccessory getAccessoryFromIntent(Intent intent) {
+        if (intent == null) return null;
+        return intent.getParcelableExtra(UsbManager.EXTRA_ACCESSORY);
+    }
+
+    private void checkAccessory(Intent intent) {
+        if (usbManager == null || server.isAoaActive()) return;
+        UsbAccessory acc = getAccessoryFromIntent(intent);
+        if (acc == null) {
+            UsbAccessory[] list = usbManager.getAccessoryList();
+            if (list != null && list.length > 0) acc = list[0];
+        }
+        if (acc == null || !"PhoneMonitor".equals(acc.getManufacturer())) return;
+        if (usbManager.hasPermission(acc)) {
+            openAccessory(acc);
+        } else {
+            Intent perm = new Intent(ACTION_USB_PERMISSION).setPackage(getPackageName());
+            int flags = PendingIntent.FLAG_UPDATE_CURRENT | (Build.VERSION.SDK_INT >= 31 ? PendingIntent.FLAG_MUTABLE : 0);
+            usbManager.requestPermission(acc, PendingIntent.getBroadcast(this, 0, perm, flags));
+        }
+    }
+
+    private void openAccessory(UsbAccessory acc) {
+        if (server.isAoaActive()) return;
+        ParcelFileDescriptor pfd = usbManager.openAccessory(acc);
+        if (pfd != null) server.connectAoa(pfd);
     }
 
     /** Highest refresh rate available at the current resolution (90/120Hz panels). */
@@ -91,6 +163,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, St
     protected void onResume() {
         super.onResume();
         hideSystemUi();
+        checkAccessory(getIntent());
     }
 
     @Override
@@ -212,6 +285,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, St
 
     @Override
     protected void onDestroy() {
+        try { unregisterReceiver(usbReceiver); } catch (Exception ignored) { }
         server.setUi(null);
         super.onDestroy();
     }

@@ -5,7 +5,7 @@
 // Every message: [u8 type][u32 length BE][payload]
 namespace proto {
 
-constexpr uint16_t VERSION = 6;
+constexpr uint16_t VERSION = 7;
 constexpr uint16_t LOCAL_PORT = 27183;
 constexpr const char* SOCKET_NAME = "phonemonitor"; // Android localabstract socket
 

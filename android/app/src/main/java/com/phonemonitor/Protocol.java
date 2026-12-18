@@ -2,7 +2,7 @@ package com.phonemonitor;
 
 /** Wire protocol shared with the Windows app (windows/src/protocol.h). */
 final class Protocol {
-    static final int VERSION = 6;
+    static final int VERSION = 7;
     static final String SOCKET_NAME = "phonemonitor";
 
     // phone -> pc

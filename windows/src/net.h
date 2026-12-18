@@ -4,18 +4,28 @@
 #include <mutex>
 #include <vector>
 
-class Connection {
+class Transport {
+public:
+    virtual ~Transport() = default;
+    virtual void close() = 0;
+    virtual bool isOpen() const = 0;
+    virtual void setRecvTimeout(int ms) = 0;
+    // Thread-safe. Sends [u8 type][u32 len BE][a][b].
+    virtual bool send(uint8_t type, const void* a, uint32_t alen, const void* b = nullptr, uint32_t blen = 0) = 0;
+    // Blocking. Returns false on error / timeout / close.
+    virtual bool recv(uint8_t& type, std::vector<uint8_t>& payload) = 0;
+};
+
+class Connection : public Transport {
 public:
     Connection();
-    ~Connection();
+    ~Connection() override;
     bool connectTo(const char* host, uint16_t port);
-    void close();
-    bool isOpen() const { return s_ != INVALID_SOCKET; }
-    void setRecvTimeout(int ms);
-    // Thread-safe. Sends header + optional two payload parts without extra copies.
-    bool send(uint8_t type, const void* a, uint32_t alen, const void* b = nullptr, uint32_t blen = 0);
-    // Blocking. Returns false on error / timeout / close.
-    bool recv(uint8_t& type, std::vector<uint8_t>& payload);
+    void close() override;
+    bool isOpen() const override { return s_ != INVALID_SOCKET; }
+    void setRecvTimeout(int ms) override;
+    bool send(uint8_t type, const void* a, uint32_t alen, const void* b = nullptr, uint32_t blen = 0) override;
+    bool recv(uint8_t& type, std::vector<uint8_t>& payload) override;
 
 private:
     bool recvAll(void* buf, int len);

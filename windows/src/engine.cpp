@@ -5,8 +5,10 @@
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
+#include <memory>
 
 #include "adb.h"
+#include "aoa.h"
 #include "capture.h"
 #include "encoder.h"
 #include "input.h"
@@ -98,7 +100,7 @@ void Engine::log(const char* fmt, ...) {
 // without dropping the USB connection.
 struct Engine::Session {
     Engine& e;
-    Connection& conn;
+    Transport& conn;
     int phoneW, phoneH, phoneHz;
 
     Settings s;
@@ -117,7 +119,7 @@ struct Engine::Session {
     double latSum = 0, latMax = 0, decSum = 0;
     int latN = 0, decN = 0;
 
-    Session(Engine& en, Connection& c, int w, int h, int hz) : e(en), conn(c), phoneW(w), phoneH(h), phoneHz(hz) {}
+    Session(Engine& en, Transport& c, int w, int h, int hz) : e(en), conn(c), phoneW(w), phoneH(h), phoneHz(hz) {}
 
     void targetSize(int& w, int& h) const { resolveResolution(s, phoneW, phoneH, w, h); }
 
@@ -207,6 +209,7 @@ struct Engine::Session {
         Settings o = s;
         s = n;
         bool first = ver == 0;
+        if (!first && n.transport != o.transport) return false; // reconnect via new transport
         int ow = 0, oh = 0, nw = 0, nh = 0;
         { Settings t = s; s = o; targetSize(ow, oh); s = t; targetSize(nw, nh); }
         bool display = first || n.extend != o.extend || (!n.extend && n.mirrorDisplay != o.mirrorDisplay) ||
@@ -390,17 +393,19 @@ void Engine::threadMain() {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     log("Khởi động engine");
     Adb adb;
-    if (!adb.init(L"", L"")) {
-        log("Không tìm thấy adb.exe (đặt cạnh PhoneMonitor.exe)");
-        state_ = EngineState::Stopped;
-        return;
-    }
+    bool adbInited = false;
     const uint16_t port = proto::LOCAL_PORT;
     bool deviceReady = false, forceInstall = false, waitedMsg = false, versionMismatch = false;
     int mismatchCount = 0;
     int failures = 0;
+    std::string lastAoaMsg;
+    int lastTransport = -1;
 
     auto setupDevice = [&]() -> bool {
+        if (!adbInited) {
+            adbInited = adb.init(L"", L"");
+            if (!adbInited) { log("Không tìm thấy adb.exe (đặt cạnh PhoneMonitor.exe)"); return false; }
+        }
         std::string out;
         adb.run(L"get-state", &out, 5000);
         if (out.rfind("device", 0) != 0) return false;
@@ -436,42 +441,77 @@ void Engine::threadMain() {
     };
 
     while (!stop_) {
-        if (!deviceReady) {
+        int tr = settings().transport;
+        if (tr != lastTransport) {
+            lastTransport = tr;
+            deviceReady = false;
+            waitedMsg = false;
+            lastAoaMsg.clear();
+            log(tr == 1 ? "Chế độ kết nối: USB trực tiếp (AOA)" : "Chế độ kết nối: ADB (USB-C)");
+        }
+
+        std::unique_ptr<Transport> conn;
+        if (tr == 1) {
             state_ = EngineState::WaitingDevice;
-            deviceReady = setupDevice();
-            if (!deviceReady) {
-                if (!waitedMsg) log("Chờ điện thoại: cắm USB-C, bật USB debugging");
-                waitedMsg = true;
-                for (int i = 0; i < 10 && !stop_; i++) Sleep(100);
+            auto aoa = std::make_unique<AoaConnection>();
+            std::string msg, model;
+            if (!aoa->connect(msg, model)) {
+                if (msg != lastAoaMsg) { log("%s", msg.c_str()); lastAoaMsg = msg; }
+                for (int i = 0; i < 8 && !stop_ && settings().transport == 1; i++) Sleep(100);
                 continue;
             }
-            log("Đã thấy điện thoại %s", phone().model.c_str());
-            failures = 0;
-        }
-        state_ = EngineState::Connecting;
-        Connection conn;
-        bool ok = conn.connectTo("127.0.0.1", port);
-        int w = 0, h = 0, hz = 60;
-        if (ok) {
-            conn.setRecvTimeout(2000);
-            uint8_t type = 0;
-            std::vector<uint8_t> p;
-            ok = conn.recv(type, p) && type == proto::MSG_HELLO && p.size() >= 18;
-            if (ok) {
-                uint16_t ver = proto::get16(&p[0]);
-                w = (int)proto::get32(&p[2]);
-                h = (int)proto::get32(&p[6]);
-                uint32_t mhz = proto::get32(&p[10]);
-                hz = (int)((mhz + 500) / 1000);
-                std::lock_guard<std::mutex> lk(m_);
-                phone_.w = w; phone_.h = h; phone_.hz = mhz / 1000.f; phone_.dpi = (int)proto::get32(&p[14]);
-                if (ver != proto::VERSION) {
-                    ok = false;
-                    versionMismatch = true;
+            lastAoaMsg.clear();
+            if (!model.empty()) { std::lock_guard<std::mutex> lk(m_); phone_.model = model; }
+            log("Đã mở USB Accessory (AOA): %s", model.empty() ? "Android" : model.c_str());
+            state_ = EngineState::Connecting;
+            conn = std::move(aoa);
+        } else {
+            if (!deviceReady) {
+                state_ = EngineState::WaitingDevice;
+                deviceReady = setupDevice();
+                if (!deviceReady) {
+                    if (!waitedMsg) log("Chờ điện thoại: cắm USB-C, bật USB debugging");
+                    waitedMsg = true;
+                    for (int i = 0; i < 10 && !stop_ && settings().transport == 0; i++) Sleep(100);
+                    continue;
                 }
+                log("Đã thấy điện thoại %s", phone().model.c_str());
+                failures = 0;
             }
-            if (versionMismatch) {
-                versionMismatch = false;
+            state_ = EngineState::Connecting;
+            auto tcp = std::make_unique<Connection>();
+            if (!tcp->connectTo("127.0.0.1", port)) {
+                if (++failures % 10 == 0) deviceReady = false;
+                for (int i = 0; i < 3 && !stop_; i++) Sleep(100);
+                continue;
+            }
+            conn = std::move(tcp);
+        }
+
+        int w = 0, h = 0, hz = 60;
+        conn->setRecvTimeout(tr == 1 ? 4000 : 2000);
+        uint8_t type = 0;
+        std::vector<uint8_t> p;
+        bool ok = conn->recv(type, p) && type == proto::MSG_HELLO && p.size() >= 18;
+        if (ok) {
+            uint16_t ver = proto::get16(&p[0]);
+            w = (int)proto::get32(&p[2]);
+            h = (int)proto::get32(&p[6]);
+            uint32_t mhz = proto::get32(&p[10]);
+            hz = (int)((mhz + 500) / 1000);
+            std::lock_guard<std::mutex> lk(m_);
+            phone_.w = w; phone_.h = h; phone_.hz = mhz / 1000.f; phone_.dpi = (int)proto::get32(&p[14]);
+            if (ver != proto::VERSION) {
+                ok = false;
+                versionMismatch = true;
+            }
+        }
+        if (versionMismatch) {
+            versionMismatch = false;
+            if (tr == 1) {
+                log("App trên điện thoại khác phiên bản -> hãy chuyển tạm sang ADB để tự cập nhật APK hoặc cài PhoneMonitor.apk mới.");
+                for (int i = 0; i < 50 && !stop_; i++) Sleep(100);
+            } else {
                 if (++mismatchCount <= 1) {
                     log("App trên điện thoại khác phiên bản -> cài lại");
                     forceInstall = true;
@@ -483,18 +523,18 @@ void Engine::threadMain() {
             }
         }
         if (!ok) {
-            conn.close();
-            if (++failures % 10 == 0) deviceReady = false;
+            conn->close();
+            if (tr == 0 && ++failures % 10 == 0) deviceReady = false;
             for (int i = 0; i < 3 && !stop_; i++) Sleep(100);
             continue;
         }
-        conn.setRecvTimeout(0);
+        conn->setRecvTimeout(0);
         failures = 0;
         mismatchCount = 0;
-        log("Đã kết nối: %dx%d @%dHz", w, h, hz);
+        log("Đã kết nối (%s): %dx%d @%dHz", tr == 1 ? "AOA" : "ADB", w, h, hz);
         state_ = EngineState::Streaming;
         {
-            Session sess(*this, conn, w, h, hz);
+            Session sess(*this, *conn, w, h, hz);
             sess.run();
         }
         {
@@ -506,9 +546,11 @@ void Engine::threadMain() {
         waitedMsg = false;
         for (int i = 0; i < 5 && !stop_; i++) Sleep(100);
     }
-    wchar_t fwd[64];
-    swprintf(fwd, 64, L"forward --remove tcp:%u", port);
-    adb.run(fwd, nullptr, 5000);
+    if (adbInited) {
+        wchar_t fwd[64];
+        swprintf(fwd, 64, L"forward --remove tcp:%u", port);
+        adb.run(fwd, nullptr, 5000);
+    }
     state_ = EngineState::Stopped;
     log("Đã dừng");
 }
