@@ -448,6 +448,11 @@ void Engine::threadMain() {
             waitedMsg = false;
             lastAoaMsg.clear();
             log(tr == 1 ? "Chế độ kết nối: USB trực tiếp (AOA)" : "Chế độ kết nối: ADB (USB-C)");
+            if (tr == 1) {
+                // Release Windows WinUSB handle if adb.exe is holding the phone
+                if (!adbInited) adbInited = adb.init(L"", L"");
+                if (adbInited) { adb.run(L"kill-server", nullptr, 5000); adbInited = false; }
+            }
         }
 
         std::unique_ptr<Transport> conn;
