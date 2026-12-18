@@ -39,6 +39,8 @@ public:
     EngineStats stats();
     void history(std::vector<float>& latency, std::vector<float>& fps);
     std::vector<std::string> logs();
+    bool aoaDriverMissing() { std::lock_guard<std::mutex> lk(m_); return aoaDriverMissing_; }
+    void retryAoa() { aoaRetry_ = true; }
 
 private:
     void threadMain();
@@ -48,6 +50,7 @@ private:
 
     std::thread thread_;
     std::atomic<bool> stop_{false};
+    std::atomic<bool> aoaRetry_{false};
     std::atomic<EngineState> state_{EngineState::Stopped};
 
     std::mutex m_;
@@ -57,4 +60,5 @@ private:
     EngineStats stats_;
     std::deque<float> latHist_, fpsHist_;
     std::deque<std::string> logs_;
+    bool aoaDriverMissing_ = false;
 };

@@ -17,6 +17,7 @@ public:
     // Returns true when bulk endpoints are open and ready.
     // On false, statusMsg explains why (e.g. waiting, switched to AOA, missing WinUSB).
     bool connect(std::string& statusMsg, std::string& modelOut);
+    bool needDriver = false; // last connect() failed because the AOA interface has no WinUSB driver
 
     void close() override;
     bool isOpen() const override { return dev_ != nullptr && !closed_; }

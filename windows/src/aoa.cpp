@@ -91,6 +91,7 @@ void AoaConnection::close() {
 
 bool AoaConnection::connect(std::string& statusMsg, std::string& modelOut) {
     close();
+    needDriver = false;
     if (!ctx_) { statusMsg = "Không khởi tạo được libusb"; return false; }
 
     libusb_device** list = nullptr;
@@ -133,12 +134,14 @@ bool AoaConnection::connect(std::string& statusMsg, std::string& modelOut) {
         return true;
     }
 
-    // Pass 2: switch an attached Android phone into AOA mode
+    // Pass 2: switch an attached Android phone into AOA mode (never re-switch a device already in AOA mode,
+    // that would make the phone re-enumerate in a loop)
     bool switched = false;
-    for (ssize_t i = 0; i < cnt; i++) {
+    for (ssize_t i = 0; i < cnt && !sawAoaNeedDriver; i++) {
         libusb_device_descriptor d{};
         if (libusb_get_device_descriptor(list[i], &d) != 0) continue;
         if (!isAndroidVid(d.idVendor)) continue;
+        if (d.idVendor == VID_GOOGLE && isAoaPid(d.idProduct)) continue;
 
         libusb_device_handle* h = nullptr;
         int r = libusb_open(list[i], &h);
@@ -165,12 +168,13 @@ bool AoaConnection::connect(std::string& statusMsg, std::string& modelOut) {
     }
 
     libusb_free_device_list(list, 1);
-    if (switched) {
+    if (sawAoaNeedDriver) {
+        needDriver = true;
+        statusMsg = "Điện thoại đã ở chế độ AOA nhưng Windows chưa có driver WinUSB cho 'Android Accessory Interface' (cài 1 lần bằng Zadig)";
+    } else if (switched) {
         statusMsg = "Đã chuyển điện thoại sang USB Accessory (AOA), đang chờ nhận lại...";
-    } else if (sawAoaNeedDriver) {
-        statusMsg = "Điện thoại đã ở chế độ AOA nhưng Windows chưa gán driver WinUSB (dùng Zadig cài WinUSB cho 18D1:2D00/2D01)";
     } else if (sawAndroidNeedDriver) {
-        statusMsg = "Thấy điện thoại nhưng thiếu driver WinUSB cho libusb (cài WinUSB bằng Zadig hoặc dùng chế độ ADB)";
+        statusMsg = "Thấy điện thoại nhưng không mở được qua libusb (thiếu driver WinUSB)";
     } else {
         statusMsg = "Chờ điện thoại cắm cáp USB-C (AOA)...";
     }

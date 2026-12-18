@@ -329,9 +329,21 @@ void drawSettings(const PhoneInfo& ph) {
     const char* trs[] = {"ADB (USB-C)", "USB trực tiếp (AOA)"};
     if (segmented("transport", &tr, trs, 2)) { g_set.transport = tr; applySettings(); }
     if (tr == 1) {
-        ImGui::PushStyleColor(ImGuiCol_Text, MUTED);
-        ImGui::TextWrapped("Truyền USB thô bỏ qua ADB. Nếu Windows chưa tự nhận driver WinUSB cho thiết bị AOA, dùng Zadig cài WinUSB.");
-        ImGui::PopStyleColor();
+        if (g_engine.aoaDriverMissing()) {
+            ImGui::PushStyleColor(ImGuiCol_Text, WARN);
+            ImGui::TextWrapped("Windows chưa có driver WinUSB cho chế độ AOA, đang tạm dùng ADB. Cài 1 lần bằng Zadig:");
+            ImGui::PopStyleColor();
+            ImGui::PushStyleColor(ImGuiCol_Text, MUTED);
+            ImGui::TextWrapped("1. Options -> List All Devices\n2. Chọn \"Android Accessory Interface (Interface 0)\"\n3. Chọn WinUSB -> Install Driver\n4. Bấm lại \"USB trực tiếp (AOA)\"");
+            ImGui::PopStyleColor();
+            if (ImGui::Button("Mở trang tải Zadig")) ShellExecuteW(nullptr, L"open", L"https://zadig.akeo.ie/", nullptr, nullptr, SW_SHOWNORMAL);
+            ImGui::SameLine();
+            if (ImGui::Button("Thử lại AOA")) g_engine.retryAoa();
+        } else {
+            ImGui::PushStyleColor(ImGuiCol_Text, MUTED);
+            ImGui::TextWrapped("Truyền USB thô bỏ qua ADB. Lần đầu cần cài driver WinUSB (Zadig) và bấm \"Luôn mở\" trên điện thoại.");
+            ImGui::PopStyleColor();
+        }
     }
 
     sectionTitle("HIỂN THỊ");

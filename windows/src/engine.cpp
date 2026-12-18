@@ -290,6 +290,7 @@ struct Engine::Session {
         };
 
         while (alive && !e.stop_) {
+            if (e.aoaRetry_) break; // user asked to retry AOA: drop the fallback ADB session
             // live settings
             uint32_t v = e.settingsVersion_;
             if (v != ver) {
@@ -400,6 +401,8 @@ void Engine::threadMain() {
     int failures = 0;
     std::string lastAoaMsg;
     int lastTransport = -1;
+    int aoaDriverMisses = 0;
+    bool aoaFallback = false; // AOA chosen but driver missing -> stream over ADB meanwhile
 
     auto setupDevice = [&]() -> bool {
         if (!adbInited) {
@@ -441,18 +444,26 @@ void Engine::threadMain() {
     };
 
     while (!stop_) {
-        int tr = settings().transport;
-        if (tr != lastTransport) {
-            lastTransport = tr;
+        const int wanted = settings().transport;
+        if (wanted != lastTransport) {
+            lastTransport = wanted;
+            aoaFallback = false;
+            aoaDriverMisses = 0;
             deviceReady = false;
             waitedMsg = false;
             lastAoaMsg.clear();
-            log(tr == 1 ? "Chế độ kết nối: USB trực tiếp (AOA)" : "Chế độ kết nối: ADB (USB-C)");
-            if (tr == 1) {
+            log(wanted == 1 ? "Chế độ kết nối: USB trực tiếp (AOA)" : "Chế độ kết nối: ADB (USB-C)");
+            if (wanted == 1) {
                 // Release Windows WinUSB handle if adb.exe is holding the phone
                 if (!adbInited) adbInited = adb.init(L"", L"");
                 if (adbInited) { adb.run(L"kill-server", nullptr, 5000); adbInited = false; }
             }
+        }
+        if (aoaRetry_.exchange(false)) { aoaFallback = false; aoaDriverMisses = 0; lastAoaMsg.clear(); log("Thử lại AOA..."); }
+        const int tr = (wanted == 1 && !aoaFallback) ? 1 : 0;
+        {
+            std::lock_guard<std::mutex> lk(m_);
+            aoaDriverMissing_ = aoaFallback;
         }
 
         std::unique_ptr<Transport> conn;
@@ -462,9 +473,15 @@ void Engine::threadMain() {
             std::string msg, model;
             if (!aoa->connect(msg, model)) {
                 if (msg != lastAoaMsg) { log("%s", msg.c_str()); lastAoaMsg = msg; }
+                if (aoa->needDriver && ++aoaDriverMisses >= 3) {
+                    aoaFallback = true;
+                    log("Tạm dùng ADB để vẫn lên hình. Cài driver WinUSB rồi bấm lại 'USB trực tiếp (AOA)'.");
+                    continue;
+                }
                 for (int i = 0; i < 8 && !stop_ && settings().transport == 1; i++) Sleep(100);
                 continue;
             }
+            aoaDriverMisses = 0;
             lastAoaMsg.clear();
             if (!model.empty()) { std::lock_guard<std::mutex> lk(m_); phone_.model = model; }
             log("Đã mở USB Accessory (AOA): %s", model.empty() ? "Android" : model.c_str());
@@ -477,7 +494,7 @@ void Engine::threadMain() {
                 if (!deviceReady) {
                     if (!waitedMsg) log("Chờ điện thoại: cắm USB-C, bật USB debugging");
                     waitedMsg = true;
-                    for (int i = 0; i < 10 && !stop_ && settings().transport == 0; i++) Sleep(100);
+                    for (int i = 0; i < 10 && !stop_ && settings().transport == wanted; i++) Sleep(100);
                     continue;
                 }
                 log("Đã thấy điện thoại %s", phone().model.c_str());
